@@ -34,12 +34,18 @@ if ($freeGB -lt 60) { throw "Only $freeGB GB free on C:. Need ~60 GB (download +
 
 # --- 1. Remove Docker Desktop from the host -----------------------------------
 if (-not $KeepDockerDesktop) {
-    Write-Host "== Removing Docker Desktop and its WSL VMs from Windows" -ForegroundColor Cyan
-    Get-Process 'Docker Desktop','com.docker.backend' -ErrorAction SilentlyContinue | Stop-Process -Force
-    winget uninstall --id Docker.DockerDesktop -e --silent 2>$null
-    wsl --shutdown 2>$null
-    wsl --unregister docker-desktop      2>$null
-    wsl --unregister docker-desktop-data 2>$null
+    $dd = Test-Path "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
+    if ($dd) {
+        Write-Host "== Removing Docker Desktop and its WSL VMs from Windows" -ForegroundColor Cyan
+        $ErrorActionPreference = 'Continue'      # native tools write to stderr; don't treat that as fatal
+        Get-Process 'Docker Desktop','com.docker.backend' -ErrorAction SilentlyContinue | Stop-Process -Force
+        winget uninstall --id Docker.DockerDesktop -e --silent | Out-Null
+        $distros = (wsl.exe -l -q 2>$null) -replace "`0",'' | Where-Object { $_ -match 'docker-desktop' }
+        foreach ($d in $distros) { wsl.exe --unregister $d.Trim() | Out-Null }
+        $ErrorActionPreference = 'Stop'
+    } else {
+        Write-Host "== Docker Desktop not installed - skipping removal" -ForegroundColor DarkGray
+    }
 }
 
 # --- 2. Download + verify the Kali Hyper-V image --------------------------------
