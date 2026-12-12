@@ -12,16 +12,18 @@ winget install --id LizardByte.Sunshine -e --accept-source-agreements --accept-p
 Write-Host "`n>> Sign in to Tailscale now (tray icon), then press Enter." -ForegroundColor Yellow
 Read-Host | Out-Null
 
-Write-Host "== Removing any allow rules Sunshine's installer created" -ForegroundColor Cyan
-Get-NetFirewallRule | Where-Object { $_.DisplayName -match 'Sunshine' -and $_.Direction -eq 'Inbound' } |
-    Remove-NetFirewallRule
-
-Write-Host "== Allowing Sunshine ports only from the tailnet, only on the Tailscale adapter" -ForegroundColor Cyan
+Write-Host "== Allowing Sunshine ports only from tailnet addresses (100.64.0.0/10)" -ForegroundColor Cyan
 $ts = '100.64.0.0/10'
+Get-NetFirewallRule -DisplayName 'LAB Sunshine*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -DisplayName 'LAB Sunshine TCP (Tailscale only)' -Direction Inbound -Action Allow `
-    -Protocol TCP -LocalPort 47984,47989,48010 -RemoteAddress $ts -InterfaceAlias 'Tailscale' -Profile Any | Out-Null
+    -Protocol TCP -LocalPort 47984,47989,48010 -RemoteAddress $ts -Profile Any | Out-Null
 New-NetFirewallRule -DisplayName 'LAB Sunshine UDP (Tailscale only)' -Direction Inbound -Action Allow `
-    -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress $ts -InterfaceAlias 'Tailscale' -Profile Any | Out-Null
+    -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress $ts -Profile Any | Out-Null
+
+# Only now remove Sunshine's own (LAN-wide) rules, so a failure above never locks you out
+Write-Host "== Removing Sunshine installer's LAN-wide allow rules" -ForegroundColor Cyan
+Get-NetFirewallRule | Where-Object { $_.DisplayName -match 'Sunshine' -and $_.DisplayName -notlike 'LAB*' -and $_.Direction -eq 'Inbound' } |
+    Remove-NetFirewallRule
 # 47990 (Sunshine web admin) gets NO rule - it stays localhost-only.
 
 Write-Host "== Locking down Sunshine config" -ForegroundColor Cyan
