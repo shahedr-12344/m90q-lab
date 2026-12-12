@@ -15,10 +15,23 @@ Get-ChildItem -Recurse | Unblock-File
 Set-ExecutionPolicy -Scope Process Bypass
 .\01-harden-host.ps1      # then reboot
 .\02-remote-access.ps1    # Tailscale + Sunshine, Tailscale-only firewall
-.\03-install-docker.ps1   # then sign out/in, set Docker Desktop settings
-cd toolbox; docker compose up -d --build
-docker exec -it kali zsh
+.\04-hyperv-lab.ps1       # Kali Hyper-V VM, host integration off, removes Docker Desktop
 ```
+
+Then in the VM (Hyper-V Manager → redlab → Connect, login kali/kali):
+
+```bash
+git clone https://github.com/shahedr-12344/m90q-lab ~/m90q-lab
+sudo bash ~/m90q-lab/vm/vm-setup.sh
+```
+
+Reboot the VM, check it, shut it down, then on Windows:
+
+```powershell
+Checkpoint-VM -Name redlab -SnapshotName '01-clean'
+```
+
+> `03-install-docker.ps1` and `toolbox/` are the older Docker-Desktop-on-Windows setup. With the VM you can skip 03 - script 04 removes Docker Desktop anyway.
 
 Run `02` while sitting at the machine or already streaming **via the Tailscale IP** - it removes Sunshine's LAN firewall rules.
 
@@ -30,14 +43,18 @@ Run `02` while sitting at the machine or already streaming **via the Tailscale I
 | `02-remote-access.ps1` | Install Tailscale + Sunshine, allow Sunshine ports only from 100.64.0.0/10 on the Tailscale adapter, UPnP off, web UI localhost-only |
 | `03-install-docker.ps1` | Docker Desktop + docker-users group |
 | `tailscale-acl.hujson` | Paste into Tailscale admin → Access Controls (tag M90q `tag:lab`, Claw `tag:claw`) |
-| `toolbox/` | Kali headless container + optional browser desktop on 127.0.0.1:6901 |
+| `04-hyperv-lab.ps1` | Downloads + verifies Kali Hyper-V image, creates locked-down VM `redlab`, checkpoint `00-fresh-image` |
+| `vm/vm-setup.sh` | Inside the VM: new password, ufw deny-in, SSH off, Docker (loopback-only ports), Atomic Red Team defs |
+| `vm/targets-compose.yml` | Juice Shop + DVWA practice targets, VM-loopback only |
+| `toolbox/` | (legacy) Kali container for Docker Desktop on Windows |
 | `reset-lab.ps1` | Wipe containers (`-Level Toolbox`) or all of Docker (`-Level Docker`) |
 
 ## Reset levels
 
-1. **Toolbox** - `.\reset-lab.ps1` then `docker compose up -d --build`
-2. **Docker** - `.\reset-lab.ps1 -Level Docker`, restart Docker Desktop, rebuild
-3. **Host** - unplug network, remove machine in Tailscale admin, Settings → System → Recovery → Reset this PC → Remove everything → Cloud download, then follow the build order above. Re-pair Moonlight, rotate Sunshine password.
+1. **Targets** - in the VM: `docker-compose -f vm/targets-compose.yml down -v` then `up -d`
+2. **VM** - on Windows: `Restore-VMCheckpoint -VMName redlab -Name '01-clean' -Confirm:$false` (seconds)
+3. **Fresh Kali** - restore `00-fresh-image` and rerun `vm-setup.sh`, or delete the VM and rerun `04`
+4. **Host** - unplug network, remove machine in Tailscale admin, Settings → System → Recovery → Reset this PC → Remove everything → Cloud download, then follow the build order above (03 can be skipped). Re-pair Moonlight, rotate Sunshine password.
 
 ## Rules
 

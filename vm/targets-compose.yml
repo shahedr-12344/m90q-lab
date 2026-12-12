@@ -1,0 +1,27 @@
+# Deliberately vulnerable practice targets - run INSIDE the redlab VM only.
+# Reachable from the VM on 127.0.0.1 only (never from Windows or your LAN).
+# The 'publish' network is needed for the port mapping and also gives them outbound internet;
+# remove a service from 'publish' to cut it off completely.
+#   docker-compose -f targets-compose.yml up -d
+#   docker-compose -f targets-compose.yml down -v      (reset them)
+
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: juice-shop
+    networks: [targets, publish]
+    ports: ["127.0.0.1:3000:3000"]
+    restart: "no"
+
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: dvwa
+    networks: [targets, publish]
+    ports: ["127.0.0.1:8081:80"]
+    restart: "no"
+
+networks:
+  targets:
+    internal: true      # target-to-target traffic
+  publish:
+    driver: bridge      # only used to map the loopback ports above
