@@ -1,0 +1,28 @@
+# secrets
+.env
+*.key
+*.pem
+*.ppk
+id_*
+*.kdbx
+*.ovpn
+*.conf.local
+credentials*
+# engagement output - never commit
+loot/
+results/
+output/
+*.pcap
+*.pcapng
+*.cap
+*.hash
+*.hashes
+*.potfile
+*.nessus
+*.xml.scan
+*.gnmap
+*.nmap
+# misc
+*.log
+Thumbs.db
+.DS_Store

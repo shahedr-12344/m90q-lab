@@ -1,0 +1,45 @@
+# Lab toolbox. Nothing here publishes a port to the LAN.
+# Start:  docker compose up -d --build      Shell:  docker exec -it kali zsh
+# Desktop (optional):  docker compose --profile desktop up -d   -> https://localhost:6901
+
+name: redlab
+
+services:
+  kali:
+    build: .
+    container_name: kali
+    hostname: kali
+    tty: true
+    stdin_open: true
+    networks: [labnet]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, NET_ADMIN, CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]   # raw sockets for nmap etc.
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - work:/work          # named volume - NOT a folder on your C: drive
+    mem_limit: 6g
+    pids_limit: 2048
+    restart: "no"
+
+  kali-desktop:
+    profiles: [desktop]
+    image: kasmweb/kali-rolling-desktop:1.16.0
+    container_name: kali-desktop
+    networks: [labnet]
+    shm_size: 512m
+    environment:
+      VNC_PW: ${KASM_PW:?set KASM_PW in a .env file}
+    ports:
+      - "127.0.0.1:6901:6901"   # loopback only - reachable from this PC, not the network
+    volumes:
+      - work:/home/kasm-user/work
+    mem_limit: 4g
+    restart: "no"
+
+networks:
+  labnet:
+    driver: bridge
+
+volumes:
+  work:

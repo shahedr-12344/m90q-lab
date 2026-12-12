@@ -1,0 +1,18 @@
+// Tailscale access policy: only the Claw may reach the lab box, only on Sunshine ports.
+// The lab box can reach nothing else on your tailnet.
+// 1) In the admin console, tag the M90q as tag:lab and the Claw as tag:claw
+//    (Machines > ... > Edit ACL tags).  2) Paste this into Access Controls.
+{
+  "tagOwners": {
+    "tag:lab":  ["autogroup:admin"],
+    "tag:claw": ["autogroup:admin"]
+  },
+  "acls": [
+    // Claw -> lab: Sunshine streaming ports only
+    { "action": "accept", "src": ["tag:claw"],
+      "dst": ["tag:lab:47984,47989,47998,47999,48000,48002,48010"] }
+    // No rule lets tag:lab start connections to anything on the tailnet.
+    // Add your other devices' rules below as needed, never with tag:lab as src.
+  ],
+  "ssh": []
+}
