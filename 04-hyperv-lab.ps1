@@ -70,11 +70,14 @@ if (-not (Test-Path $archive)) {
 
 Write-Host "== Verifying SHA256" -ForegroundColor Cyan
 $sums     = (Invoke-WebRequest -Uri ($base + 'SHA256SUMS') -UseBasicParsing).Content
-$expected = ($sums -split "`n" | Where-Object { $_ -match [regex]::Escape($file) }) -replace '\s+.*$',''
+# match the exact filename at the end of the line (SHA256SUMS also lists similarly named files)
+$line     = $sums -split "`n" | Where-Object { $_ -match ('^[0-9a-fA-F]{64}\s+\*?' + [regex]::Escape($file) + '\s*$') } | Select-Object -First 1
+if (-not $line) { throw "No SHA256SUMS entry for $file" }
+$expected = ($line -split '\s+')[0]
 $actual   = (Get-FileHash $archive -Algorithm SHA256).Hash
 if ($expected.Trim().ToUpper() -ne $actual.ToUpper()) {
-    Remove-Item $archive -Force
-    throw "Hash mismatch - download deleted. Expected $expected, got $actual."
+    Rename-Item $archive "$archive.BAD" -Force
+    throw "Hash mismatch - download renamed to .BAD (delete it if you don't need it). Expected $expected, got $actual."
 }
 Write-Host "   OK $actual" -ForegroundColor Green
 Write-Host "   Extra check: compare this hash with the one shown on https://www.kali.org/get-kali/ (Hyper-V card)." -ForegroundColor Yellow
