@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # vm-setup.sh - run INSIDE the Kali Hyper-V VM:  sudo bash vm-setup.sh
 # Hardens the VM, installs Docker, sets up the targets stack. Safe to re-run.
+# KEEP_SSH=1 sudo -E bash vm-setup.sh  -> keeps SSH open to the Windows host only (Hyper-V Default Switch range)
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "Run with sudo"; exit 1; }
 USER_NAME="${SUDO_USER:-kali}"
@@ -26,10 +27,17 @@ apt-get install -y ufw
 ufw --force reset
 ufw default deny incoming
 ufw default allow outgoing
+if [[ "${KEEP_SSH:-0}" == "1" ]]; then
+  ufw allow from 172.16.0.0/12 to any port 22 proto tcp comment 'SSH from Windows host (Default Switch)'
+fi
 ufw --force enable
 
 echo "== Make sure nothing listens on the network"
-systemctl disable --now ssh 2>/dev/null || true
+if [[ "${KEEP_SSH:-0}" == "1" ]]; then
+  systemctl enable ssh
+else
+  systemctl disable --now ssh 2>/dev/null || true
+fi
 systemctl disable --now avahi-daemon 2>/dev/null || true
 
 echo "== Docker Engine + compose"
