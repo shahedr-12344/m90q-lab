@@ -9,6 +9,8 @@ labbot - Telegram control for the Hyper-V VMs on this host.
 """
 import asyncio
 import base64
+import datetime
+import html
 import json
 import logging
 import os
@@ -16,6 +18,7 @@ import re
 import socket
 import subprocess
 import time
+import uuid
 from logging.handlers import RotatingFileHandler
 
 import pyotp
@@ -30,6 +33,14 @@ HV = os.path.join(APP, "hv.ps1")
 DATA = os.path.join(ROOT, "data")          # the only folder labbot can write to
 STATE_FILE = os.path.join(DATA, "state.json")
 NAME_RE = re.compile(r"^[\w .\-]{1,64}$")
+SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,30}$")   # names for vault VMs / templates
+
+# privileged worker (SYSTEM) - see labctl/labworker.ps1
+LABCTL = r"C:\ProgramData\labctl"
+Q_IN = os.path.join(LABCTL, "queue", "in")
+Q_OUT = os.path.join(LABCTL, "queue", "out")
+Q_EVENTS = os.path.join(LABCTL, "queue", "events")
+VAULT_STATE = os.path.join(LABCTL, "state", "vms.json")
 
 # ---------------------------------------------------------------- config / secrets
 with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
@@ -76,11 +87,12 @@ LAST_TOTP_STEP = {"step": -1}        # no code reuse
 LAST_STRANGER_ALERT = {"t": 0.0}
 
 # Actions that need a TOTP code
-PROTECTED = {"kill", "revert", "reconnect", "lockdown", "lockdown_all"}
+PROTECTED = {"kill", "revert", "reconnect", "lockdown", "lockdown_all", "rebuild", "wipe", "create", "seal"}
 LABELS = {
     "status": "🔄 Refresh", "start": "▶️ Start", "shutdown": "⏹ Shut down", "reboot": "🔁 Reboot",
     "isolate": "🔌 Isolate network", "reconnect": "🌐 Reconnect 🔐", "checkpoint": "📸 Checkpoint",
-    "kill": "💀 Power off 🔐", "revert": "⏪ Revert to clean 🔐", "lockdown": "🚨 Lockdown 🔐",
+    "kill": "💀 Power off 🔐", "revert": "⏪ Revert (fast) 🔐", "lockdown": "🚨 Lockdown 🔐",
+    "rebuild": "🧨 Wipe & rebuild 🔐", "wipe": "🗑 Destroy forever 🔐",
 }
 
 # ---------------------------------------------------------------- hv.ps1 bridge
@@ -106,6 +118,79 @@ async def hv(action: str, name: str | None = None, arg: str | None = None):
     if not data.get("ok"):
         raise RuntimeError(data.get("error") or err.decode("utf-8", "replace")[:300])
     return data.get("data")
+
+
+# ---------------------------------------------------------------- worker bridge
+def worker_available() -> bool:
+    return os.path.isdir(Q_IN)
+
+
+def vault_names() -> set[str]:
+    try:
+        with open(VAULT_STATE, encoding="utf-8-sig") as f:
+            return set((json.load(f) or {}).keys())
+    except Exception:
+        return set()
+
+
+async def job(action: str, params: dict | None = None, progress=None, timeout: int = 7200):
+    """Queue a job for the SYSTEM worker and wait for its result."""
+    if not worker_available():
+        raise RuntimeError("Vault worker not installed (run 06-install-vault.ps1)")
+    jid = uuid.uuid4().hex
+    body = {"action": action, "params": params or {},
+            "requested": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    tmp = os.path.join(Q_IN, jid + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(body, f)
+    os.replace(tmp, os.path.join(Q_IN, jid + ".json"))
+    out = os.path.join(Q_OUT, jid + ".json")
+    prog = os.path.join(Q_OUT, jid + ".progress")
+    last = None
+    deadline = time.time() + timeout
+    picked_up = time.time() + 60
+    while time.time() < deadline:
+        if os.path.exists(out):
+            await asyncio.sleep(0.3)
+            with open(out, encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if not data.get("ok"):
+                raise RuntimeError(data.get("error") or "worker error")
+            return data.get("result")
+        if os.path.exists(prog):
+            try:
+                with open(prog, encoding="utf-8-sig") as f:
+                    txt = f.read().strip()
+                if txt and txt != last and progress:
+                    last = txt
+                    await progress(txt)
+            except OSError:
+                pass
+        elif time.time() > picked_up and os.path.exists(os.path.join(Q_IN, jid + ".json")):
+            raise RuntimeError("Worker isn't picking up jobs - is the 'labworker' task running?")
+        await asyncio.sleep(2)
+    raise RuntimeError("Timed out waiting for the worker")
+
+
+async def events_loop(app: Application) -> None:
+    """Forward notifications the worker drops in queue/events (boot restores, auto-wipes, errors)."""
+    while True:
+        try:
+            if os.path.isdir(Q_EVENTS):
+                for fn in sorted(os.listdir(Q_EVENTS)):
+                    if not fn.endswith(".json"):
+                        continue
+                    path = os.path.join(Q_EVENTS, fn)
+                    try:
+                        with open(path, encoding="utf-8-sig") as f:
+                            ev = json.load(f)
+                        icon = {"error": "❌", "warn": "⚠️"}.get(ev.get("level"), "ℹ️")
+                        await app.bot.send_message(OWNER, f"{icon} {ev.get('text', '')}")
+                    finally:
+                        os.remove(path)
+        except Exception as e:  # noqa: BLE001
+            log.error("events loop: %s", e)
+        await asyncio.sleep(5)
 
 
 async def visible_vms() -> list[dict]:
@@ -141,8 +226,11 @@ def vm_keyboard(name: str) -> InlineKeyboardMarkup:
         return InlineKeyboardButton(LABELS[a], callback_data=f"a|{a}|{name}")
     rows = [[b("status")], [b("start"), b("shutdown"), b("reboot")],
             [b("isolate"), b("reconnect")], [b("checkpoint"), b("kill")],
-            [b("revert")], [b("lockdown")],
-            [InlineKeyboardButton("⬅️ All VMs", callback_data="vms")]]
+            [b("revert"), b("lockdown")]]
+    if name in vault_names():
+        rows.append([b("rebuild")])
+        rows.append([b("wipe")])
+    rows.append([InlineKeyboardButton("⬅️ All VMs", callback_data="vms")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -182,15 +270,24 @@ def verify_totp(code: str) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------- actions
-async def run_action(action: str, name: str | None) -> str:
+async def run_action(action: str, name: str | None, params: dict | None = None, progress=None) -> str:
+    params = params or {}
     if action == "lockdown_all":
         results = []
         for v in await visible_vms():
             if v["state"] != "Off":
                 results.append(await run_action("lockdown", v["name"]))
         return "\n\n".join(results) or "Nothing running."
+    if action == "create":
+        return "🆕 " + str(await job("vm.create", params, progress))
+    if action == "seal":
+        return "🧊 " + str(await job("template.seal", params, progress))
 
     await check_vm(name)
+    if action == "rebuild":
+        return "🧨 " + str(await job("vm.rebuild", {"name": name}, progress))
+    if action == "wipe":
+        return "🗑 " + str(await job("vm.wipe", {"name": name}, progress))
     vcfg = VM_CFG.get(name, {})
 
     if action == "status":
@@ -221,28 +318,41 @@ async def run_action(action: str, name: str | None) -> str:
     raise ValueError(f"Unknown action {action}")
 
 
-async def do(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action: str, name: str | None) -> None:
+async def do(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action: str, name: str | None,
+             params: dict | None = None) -> None:
     chat = update.effective_chat.id
     if action in PROTECTED:
-        PENDING[OWNER] = {"action": action, "name": name, "expires": time.time() + 90}
-        target = "ALL VMs" if action == "lockdown_all" else name
+        PENDING[OWNER] = {"action": action, "name": name, "params": params, "expires": time.time() + 90}
+        target = "ALL VMs" if action == "lockdown_all" else (name or " ".join(f"{k}={v}" for k, v in (params or {}).items()))
         await ctx.bot.send_message(chat, f"🔐 <b>{action}</b> on <b>{target}</b>\nSend your 6-digit code within 90 s.",
                                    parse_mode="HTML")
         return
-    await execute(ctx, chat, action, name)
+    await execute(ctx, chat, action, name, params)
 
 
-async def execute(ctx: ContextTypes.DEFAULT_TYPE, chat: int, action: str, name: str | None) -> None:
-    log.info("ACTION %s %s", action, name)
-    msg = await ctx.bot.send_message(chat, f"⏳ {action} {name or ''}…")
+async def execute(ctx: ContextTypes.DEFAULT_TYPE, chat: int, action: str, name: str | None,
+                  params: dict | None = None) -> None:
+    label = f"{action} {name or ''}".strip()
+    log.info("ACTION %s %s %s", action, name, params or "")
+    msg = await ctx.bot.send_message(chat, f"⏳ {label}…")
+    started = time.time()
+
+    async def progress(txt: str) -> None:
+        try:
+            await msg.edit_text(f"⏳ {label}\n{txt}")
+        except Exception:  # noqa: BLE001  (Telegram rejects identical edits)
+            pass
+
     try:
-        text = await run_action(action, name)
-        markup = vm_keyboard(name) if name and action != "lockdown_all" else None
-        await msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        text = await run_action(action, name, params, progress)
+        gone = action == "wipe" or action == "lockdown_all"
+        markup = vm_keyboard(name) if name and not gone else None
+        took = int(time.time() - started)
+        await msg.edit_text(f"✅ <b>Success</b> ({took}s)\n{text}", parse_mode="HTML", reply_markup=markup)
         log.info("OK %s %s", action, name)
     except Exception as e:  # noqa: BLE001
         log.error("FAIL %s %s: %s", action, name, e)
-        await msg.edit_text(f"❌ {action} {name or ''} failed: {e}")
+        await msg.edit_text(f"❌ <b>Failed</b>: {label}\n{html.escape(str(e))}", parse_mode="HTML")
 
 
 # ---------------------------------------------------------------- handlers
@@ -253,6 +363,13 @@ HELP = (
     "/host – host status\n"
     "/checkpoint &lt;vm&gt; [name] – take a checkpoint\n"
     "/lockdown – 🔐 cut network + power off <b>every</b> VM\n\n"
+    "<b>Encrypted vaults</b>\n"
+    "/vaults – vault-managed VMs\n"
+    "/templates – golden images\n"
+    "/new &lt;name&gt; &lt;template&gt; [ephemeral] – 🔐 new VM in a fresh vault\n"
+    "/rebuild &lt;vm&gt; – 🔐 crypto-wipe + fresh copy\n"
+    "/wipe &lt;vm&gt; – 🔐 crypto-wipe, gone forever\n"
+    "/seal &lt;vm&gt; &lt;template&gt; – 🔐 save a shut-down VM as a template\n\n"
     "🔐 = needs your authenticator code"
 )
 
@@ -314,6 +431,62 @@ async def cmd_lockdown(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await do(update, ctx, "lockdown_all", None)
 
 
+def _arg(ctx, i):
+    return ctx.args[i] if ctx.args and len(ctx.args) > i else None
+
+
+async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    name, tpl, flag = _arg(ctx, 0), _arg(ctx, 1), _arg(ctx, 2)
+    if not (name and tpl and SAFE_RE.match(name) and SAFE_RE.match(tpl)) or flag not in (None, "ephemeral"):
+        await update.message.reply_text("Usage: /new <name> <template> [ephemeral]")
+        return
+    params = {"name": name, "template": tpl}
+    if flag:
+        params["ephemeral"] = "true"
+    await do(update, ctx, "create", None, params)
+
+
+async def cmd_seal(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    vm, tpl = _arg(ctx, 0), _arg(ctx, 1)
+    if not (vm and tpl and SAFE_RE.match(vm) and SAFE_RE.match(tpl)):
+        await update.message.reply_text("Usage: /seal <vm> <template>   (VM must be shut down)")
+        return
+    await do(update, ctx, "seal", None, {"vm": vm, "template": tpl})
+
+
+async def cmd_wipe(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action: str) -> None:
+    name = _arg(ctx, 0)
+    if not name or name not in vault_names():
+        await update.message.reply_text(f"Usage: /{action} <vault VM>  (only vault-managed VMs: /vaults)")
+        return
+    await do(update, ctx, action, name)
+
+
+async def cmd_templates(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        ts = await job("template.list") or []
+        if isinstance(ts, dict):
+            ts = [ts]
+        lines = [f"{'✅' if t.get('ready') else '⬜'} <b>{t['name']}</b> · {t.get('memoryGB')} GB · {t.get('cpus')} vCPU"
+                 f" · gen{t.get('generation')} · sealed {t.get('sealed') or '-'}" for t in ts]
+        await update.message.reply_text("\n".join(lines) or "No templates yet. /seal <vm> <template>",
+                                        parse_mode="HTML")
+    except Exception as e:  # noqa: BLE001
+        await update.message.reply_text(f"❌ {e}")
+
+
+async def cmd_vaults(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        vs = await job("vault.list") or []
+        if isinstance(vs, dict):
+            vs = [vs]
+        lines = [f"{'🔓' if v.get('mounted') else '🔒'} <b>{v['name']}</b> · {v.get('template')} · {v.get('vmState')}"
+                 f"{' · ephemeral' if v.get('ephemeral') else ''}" for v in vs]
+        await update.message.reply_text("\n".join(lines) or "No vault VMs yet.", parse_mode="HTML")
+    except Exception as e:  # noqa: BLE001
+        await update.message.reply_text(f"❌ {e}")
+
+
 async def on_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     p = PENDING.pop(OWNER, None)
     if not p or time.time() > p["expires"]:
@@ -324,7 +497,7 @@ async def on_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         log.warning("TOTP rejected for %s %s", p["action"], p["name"])
         await update.message.reply_text(f"❌ {why}")
         return
-    await execute(ctx, update.effective_chat.id, p["action"], p["name"])
+    await execute(ctx, update.effective_chat.id, p["action"], p["name"], p.get("params"))
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -354,6 +527,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_startup(app: Application) -> None:
     log.info("labbot started")
+    app.create_task(events_loop(app))
     try:
         await app.bot.send_message(OWNER, f"🤖 labbot online on {socket.gethostname()}. /vms")
     except Exception as e:  # noqa: BLE001
@@ -369,6 +543,12 @@ def main() -> None:
     app.add_handler(CommandHandler("host", cmd_host, filters=me))
     app.add_handler(CommandHandler("checkpoint", cmd_checkpoint, filters=me))
     app.add_handler(CommandHandler("lockdown", cmd_lockdown, filters=me))
+    app.add_handler(CommandHandler("new", cmd_new, filters=me))
+    app.add_handler(CommandHandler("seal", cmd_seal, filters=me))
+    app.add_handler(CommandHandler("wipe", lambda u, c: cmd_wipe(u, c, "wipe"), filters=me))
+    app.add_handler(CommandHandler("rebuild", lambda u, c: cmd_wipe(u, c, "rebuild"), filters=me))
+    app.add_handler(CommandHandler("templates", cmd_templates, filters=me))
+    app.add_handler(CommandHandler("vaults", cmd_vaults, filters=me))
     app.add_handler(MessageHandler(me & filters.Regex(r"^\s*\d{6}\s*$"), on_code))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(~me, stranger))

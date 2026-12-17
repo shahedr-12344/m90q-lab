@@ -96,3 +96,68 @@ Per-VM settings live in `C:\ProgramData\labbot\config.json`:
 ```
 
 Then `Stop-ScheduledTask labbot; Start-ScheduledTask labbot`.
+
+## Encrypted vaults & true wipes (06 / 07)
+
+"Revert" only rolls a VM back; the old data is still on the SSD. **Wipe** here means *cryptographic erase*:
+
+* Every managed VM lives **entirely** inside its own **VeraCrypt AES-256 container** (`C:\LabVaults\<vm>.hc`): disks, config, checkpoints, saved RAM, paging. Nothing of the VM is written to C: in the clear.
+* Each vault has its **own random key**, DPAPI-encrypted in a SYSTEM-only folder. **Ephemeral** VMs keep the key **only in RAM**: reboot = gone.
+* **Wipe** = cut network → power off → unregister → **destroy the key** → dismount → overwrite both VeraCrypt header areas with random data → delete. With no key and no headers the data is AES-256 noise. That holds on SSDs, where overwriting files doesn't.
+* **Rebuild** = wipe + brand-new vault + brand-new key + fresh clone of a **SHA-256-verified golden image**. A complete fresh start every time.
+* Privilege split: the Telegram bot (low-privilege `labbot`) can only drop whitelisted jobs in a queue. The **SYSTEM worker** (`labworker` task) validates every job (known action, strict regex on every value, must be <5 min old) before running it.
+
+### Install / migrate
+
+```powershell
+cd C:\Lab; git pull
+Set-ExecutionPolicy -Scope Process Bypass
+.\05-install-labbot.ps1        # if not done yet (creates the labbot account)
+.\06-install-vault.ps1         # VeraCrypt + engine + SYSTEM worker
+.\07-migrate-to-vault.ps1 -WipeFreeSpace   # redlab -> template 'kali' -> new encrypted redlab, old files destroyed
+```
+
+### Telegram
+
+| Command | |
+| --- | --- |
+| `/vaults` | Vault VMs, locked/unlocked, template, ephemeral |
+| `/templates` | Golden images and when they were sealed |
+| `/new <name> <template> [ephemeral]` 🔐 | New VM in a fresh vault |
+| `/rebuild <vm>` or 🧨 button 🔐 | Crypto-wipe + fresh copy of its template |
+| `/wipe <vm>` or 🗑 button 🔐 | Crypto-wipe, gone forever |
+| `/seal <vm> <template>` 🔐 | Save a shut-down VM as a golden template (also how you update one) |
+
+Every job reports live progress and ends with **✅ Success** or **❌ Failed + reason**. Boot-time events (vaults remounted, ephemeral VMs auto-wiped, errors) are pushed to you too.
+
+### Admin CLI (elevated)
+
+```powershell
+C:\ProgramData\labctl\app\labctl.ps1 templates | vaults
+... seal -VM win11 -Template win11
+... create -Name burner -Template kali
+... rebuild -Name redlab | wipe -Name redlab
+... wipe-legacy -Name oldvm     # non-vault VM: unregister + overwrite + delete its own files
+```
+
+### Adding the Windows 11 VM
+
+1. Build it normally in Hyper-V (Gen 2, Secure Boot, vTPM), install and configure, shut down.
+2. `/seal win11vm win11` (or the CLI). Settings including vTPM are captured into the template.
+3. `labctl.ps1 wipe-legacy -Name win11vm`, then `/new win11 win11`.
+4. Add `"win11": { "clean": "01-clean" }` under `vms` in `C:\ProgramData\labbot\config.json` (Revert button), restart labbot.
+
+### Extending it
+
+* New capability: write a function in `labctl/LabCtl.psm1`, add **one** entry to `$Actions` in `labctl/labworker.ps1` (with a regex per parameter), then a command or button in `bot/labbot.py` that calls `job("<action>", {...})`. Rerun `06` and `05` to deploy.
+* Worker → you notifications: call `Send-LabEvent "text"` anywhere in the engine.
+
+### The host disk still matters
+
+Golden images and Windows itself sit on C:. Encrypt the host system drive with **VeraCrypt system encryption** (pre-boot password, AES, Secure Boot stays on with VeraCrypt's Microsoft-signed loader). Do it from the VeraCrypt GUI: *System → Encrypt System Partition/Drive*, keep the rescue disk somewhere other than the M90q. Shut down (not sleep) when away: keys live in RAM while running.
+
+### Troubleshooting
+
+* `labworker` log: `C:\ProgramData\labctl\logs\labctl.log`. labbot log: `C:\ProgramData\labbot\data\labbot.log`.
+* If vault create/mount fails on the very first run, open VeraCrypt once as admin (accept the licence), close it, retry.
+* VeraCrypt passwords are passed on the worker's command line for a moment; only SYSTEM/admins can see process command lines.
