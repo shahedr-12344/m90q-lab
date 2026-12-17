@@ -62,3 +62,37 @@ Run `02` while sitting at the machine or already streaming **via the Tailscale I
 - The M90q clones with a **read-only, repo-scoped** token. Edit and push from another machine.
 - Run Atomic Red Team tests only inside a throwaway VM / Windows Sandbox, never on the M90q host.
 - Only test systems you own or have written permission to test.
+
+## labbot - Telegram control for the VMs
+
+Controls **every** Hyper-V VM on the host (redlab, a Windows 11 VM, anything you add later) from Telegram. Runs on the Windows host as a locked-down `labbot` account that's only in *Hyper-V Administrators*, uses outbound long polling (no open ports), answers only your Telegram ID, and can only run the fixed actions in `bot/hv.ps1`.
+
+Install (admin Windows PowerShell): `cd C:\Lab; git pull; .\05-install-labbot.ps1`
+You'll need a new token from **@BotFather**, your numeric ID from **@userinfobot**, and an authenticator app.
+
+| Command / button | What it does |
+| --- | --- |
+| `/vms` | List VMs, tap one for its buttons |
+| ▶️ ⏹ 🔁 | Start / graceful shutdown / reboot |
+| 🔌 Isolate | Disconnect the VM's network, keep it running |
+| 🌐 Reconnect 🔐 | Plug it back into its previous switch |
+| 📸 Checkpoint | Take a checkpoint (`/checkpoint <vm> [name]`) |
+| 💀 Power off 🔐 | Hard power-off |
+| ⏪ Revert 🔐 | Restore the VM's clean checkpoint (default `01-clean`) |
+| 🚨 Lockdown 🔐 | Cut network + power off that VM |
+| `/lockdown` 🔐 | Lockdown **every** VM |
+| `/host` | Host RAM, disk, Tailscale / Sunshine / Hyper-V service status |
+
+🔐 = asks for your 6-digit authenticator code. 5 wrong codes = 15-minute lockout; codes can't be reused.
+
+Per-VM settings live in `C:\ProgramData\labbot\config.json`:
+
+```json
+"vms": {
+  "redlab": { "clean": "01-clean", "switch": "Default Switch" },
+  "win11":  { "clean": "base",     "switch": "Default Switch" }
+},
+"hidden_vms": ["something-the-bot-must-never-touch"]
+```
+
+Then `Stop-ScheduledTask labbot; Start-ScheduledTask labbot`.

@@ -1,0 +1,4 @@
+python-telegram-bot==21.*
+pyotp>=2.9
+pywin32>=306
+qrcode>=7.4
